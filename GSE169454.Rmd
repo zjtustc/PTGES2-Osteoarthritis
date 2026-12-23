@@ -1,0 +1,625 @@
+---
+title: "GSE169454 | PTGES2 in human cartilage"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    self_contained: true
+params:
+  root: "results"
+  input: "data/GSE169454"
+  seed: 20261223
+  run_id: "v3"
+  doublet_rate: 0
+  reuse: ""
+---
+
+## Study design
+
+Seven independent cartilage samples (three normal and four OA). Sample identifiers serve as donor proxies. Harmony is used only for visualization and clustering. Donor correction may attenuate group differences. No cells are downsampled for expression statistics. Set a new run_id when changing settings. Use R >=4.3 with Seurat 5, harmony 1.x, scDblFinder, SingleCellExperiment, BiocParallel, ggplot2, Matrix, knitr and rmarkdown. Install Bioconductor packages using BiocManager. The input directory is read-only.
+
+```{r setup, message=FALSE}
+knitr::opts_chunk$set(error=FALSE,fig.width=10,fig.height=5,dpi=130)
+pk <- c("Seurat","SeuratObject","Matrix","ggplot2","harmony","scDblFinder",
+        "SingleCellExperiment","BiocParallel","knitr","patchwork","dplyr","tidyr","scales")
+missing_pk <- pk[!vapply(pk,requireNamespace,logical(1),quietly=TRUE)]
+if(length(missing_pk)) stop("Install first: ",paste(missing_pk,collapse=", "))
+library(Seurat)
+library(ggplot2)
+library(harmony)
+stopifnot(packageVersion("Seurat") >= "5.0.0")
+options(Seurat.object.assay.version="v5")
+seed <- as.integer(params$seed)
+set.seed(seed)
+paired <- FALSE
+groups <- c("Normal","OA")
+id <- "GSE169454"
+out <- file.path(params$root,id,params$run_id)
+dir.create(out,recursive=TRUE,showWarnings=FALSE)
+path <- function(f) file.path(out,f)
+csv <- function(x,f) write.csv(x,path(f),row.names=FALSE)
+fig <- function(p,f,w=10,h=5){
+  ggsave(path(paste0(f,".pdf")),plot=p,width=w,height=h)
+  print(p)
+}
+manifest <- read.csv(text="series,gsm,sample,donor_or_proxy,group,deposited
+GSE169454,GSM5203389,normal1,normal1,Normal,1716
+GSE169454,GSM5203390,normal2,normal2,Normal,1932
+GSE169454,GSM5203391,normal3,normal3,Normal,5926
+GSE169454,GSM5203392,oa1,oa1,OA,9482
+GSE169454,GSM5203393,oa2,oa2,OA,16165
+GSE169454,GSM5203394,oa3,oa3,OA,12970
+GSE169454,GSM5203395,oa4,oa4,OA,19938",colClasses=c(rep("character",5),"integer"))
+names(manifest)[4] <- "donor"
+stopifnot(!anyDuplicated(manifest$sample),!anyDuplicated(manifest$gsm))
+if(paired) stopifnot(all(table(manifest$donor,manifest$group)==1)) else
+  stopifnot(!anyDuplicated(manifest$donor))
+csv(manifest,"00_manifest.csv")
+csv(data.frame(package=pk,version=vapply(pk,function(p) as.character(packageVersion(p)),character(1))),"00_versions.csv")
+capture.output(dput(params),file=path("00_params.txt"))
+knitr::kable(manifest)
+```
+
+## Input verification
+
+The barcode reference is a cross-check, not a target retention count. Prefer deposited filtered matrices. Inspect the input log if a count differs. The standard 10x feature table must contain human gene symbols.
+
+```{r input}
+resume <- nzchar(params$reuse)
+if(!resume){
+root <- params$input
+if(!paired){
+  ex <- file.path(root,"GSE169454_RAW_extracted")
+  if(dir.exists(ex)) root <- ex
+  if(!length(list.files(root,pattern="matrix[.]mtx([.]gz)?$",recursive=TRUE))){
+    tarfile <- file.path(params$input,"GSE169454_RAW.tar")
+    if(!file.exists(tarfile)) stop("Check params$input: ",params$input)
+    root <- path("extracted")
+    dir.create(root,showWarnings=FALSE)
+    untar(tarfile,exdir=root)
+  }
+}
+files <- list.files(root,full.names=TRUE,recursive=TRUE)
+locate <- function(i){
+  r <- manifest[i,]
+  m <- files[grepl("matrix[.]mtx([.]gz)?$",basename(files))]
+  hit <- grepl(r$gsm,m,fixed=TRUE) | grepl(paste0("(^|[/_.-])",r$sample,"([/_.-]|$)"),m,ignore.case=TRUE)
+  m <- m[hit]
+  sel <- grepl("(^|[/_.-])filtered([/_.-]|$)",m,ignore.case=TRUE)
+  if(any(sel)) m <- m[sel] else if(any(grepl("_raw_matrix",basename(m),ignore.case=TRUE))) stop("Filtered matrix missing for ",r$sample)
+  if(length(m)!=1) stop("Expected one matrix for ",r$sample,". Found ",length(m))
+  prefix <- sub("matrix[.]mtx([.]gz)?$","",basename(m))
+  pick <- function(rx){
+    z <- files[dirname(files)==dirname(m) & grepl(rx,basename(files))]
+    z <- z[sub(rx,"",basename(z))==prefix]
+    if(length(z)!=1) stop("Missing/ambiguous companion file for ",m)
+    z
+  }
+  data.frame(sample=r$sample,matrix=m,features=pick("(features|genes)[.]tsv([.]gz)?$"),
+             barcodes=pick("barcodes[.]tsv([.]gz)?$"))
+}
+inputs <- do.call(rbind,lapply(seq_len(nrow(manifest)),locate))
+stopifnot(!anyDuplicated(inputs$matrix))
+csv(inputs,"00_inputs.csv")
+read_matrix <- function(i){
+  r <- inputs[i,]
+  feat <- read.delim(r$features,header=FALSE,quote="",comment.char="",colClasses="character")
+  bc <- readLines(r$barcodes,warn=FALSE)
+  con <- if(endsWith(r$matrix,".gz")) gzfile(r$matrix,"rt") else file(r$matrix,"rt")
+  on.exit(close(con))
+  m <- Matrix::readMM(con)
+  if(nrow(m)!=nrow(feat) && ncol(m)==nrow(feat)) m <- Matrix::t(m)
+  stopifnot(nrow(m)==nrow(feat),ncol(m)==length(bc),!anyDuplicated(bc))
+  if(ncol(feat)>=3 && any(feat[[3]]=="Gene Expression")){
+    k <- feat[[3]]=="Gene Expression"
+    m <- m[k,,drop=FALSE]
+    feat <- feat[k,,drop=FALSE]
+  }
+  rownames(m) <- make.unique(feat[[min(2,ncol(feat))]])
+  colnames(m) <- paste(r$sample,bc,sep="_")
+  stopifnot("PTGES2" %in% rownames(m),any(startsWith(rownames(m),"MT-")))
+  if(ncol(m)!=manifest$deposited[i]) stop("Check barcode count for ",r$sample)
+  as(m,"CsparseMatrix")
+}
+} else {
+  stopifnot(dir.exists(params$reuse))
+  message("Using saved analysis: ",params$reuse)
+}
+```
+
+## Cell QC and doublets
+
+Retain 200 < genes < 5000, UMI ≥ 1000, mitochondrial fraction < 10%, hemoglobin fraction < 5% and log10(genes)/log10(UMI) ≥ 0.7. Each sample is assumed to represent a separate capture. scDblFinder is run separately after QC on raw RNA counts using random artificial doublets, automatic expected rate unless supplied, and serial computation. Confirm capture structure before interpretation. The original-study QC is not inferred from the deposited matrices.
+
+```{r qc}
+if(!resume){
+hb <- c("HBA1","HBA2","HBB","HBD","HBE1","HBG1","HBG2","HBM","HBZ")
+if(params$doublet_rate!=0) stopifnot(is.numeric(params$doublet_rate),
+  length(params$doublet_rate)==1,params$doublet_rate>0,params$doublet_rate<1)
+one <- function(i){
+  r <- manifest[i,]
+  m <- read_matrix(i)
+  if(!any(rownames(m)%in%hb)) stop("Check Hb gene symbols for ",r$sample)
+  u <- Matrix::colSums(m)
+  g <- Matrix::colSums(m>0)
+  pct <- function(ix) 100*Matrix::colSums(m[ix,,drop=FALSE])/pmax(u,1)
+  a <- data.frame(cell=colnames(m),sample=r$sample,donor=r$donor,group=r$group,
+    UMI=u,genes=g,mt=pct(startsWith(rownames(m),"MT-")),hb=pct(rownames(m)%in%hb),
+    complexity=log10(pmax(g,1))/log10(pmax(u,2)),raw_PTGES2=as.numeric(m["PTGES2",]),
+    row.names=colnames(m))
+  a$pass <- with(a,genes>200 & genes<5000 & UMI>=1000 & mt<10 & hb<5 & complexity>=.7)
+  if(sum(a$pass)<100) stop("Too few QC cells for doublet detection: ",r$sample)
+  sce <- SingleCellExperiment::SingleCellExperiment(assays=list(counts=m[,a$pass,drop=FALSE]))
+  set.seed(seed+i)
+  args <- list(sce=sce,clusters=FALSE,BPPARAM=BiocParallel::SerialParam(RNGseed=seed+i))
+  if(params$doublet_rate!=0) args$dbr <- params$doublet_rate
+  sce <- do.call(scDblFinder::scDblFinder,args)
+  stopifnot(identical(colnames(sce),a$cell[a$pass]))
+  a$call <- "QC_failed"
+  a$score <- NA_real_
+  a$call[a$pass] <- as.character(sce$scDblFinder.class)
+  a$score[a$pass] <- sce$scDblFinder.score
+  stopifnot(all(a$call[a$pass]%in%c("doublet","singlet")))
+  a$singlet <- a$call=="singlet"
+  stopifnot(sum(a$singlet)>0)
+  a$total_genes <- sum(Matrix::rowSums(m)>0)
+  a$qc_genes <- sum(Matrix::rowSums(m[,a$pass,drop=FALSE])>0)
+  a$singlet_genes <- sum(Matrix::rowSums(m[,a$singlet,drop=FALSE])>0)
+  a$expr <- log1p(10000*a$raw_PTGES2/pmax(u,1))
+  csv(a,paste0("01_",r$sample,"_cells.csv"))
+  x <- CreateSeuratObject(m[,a$singlet,drop=FALSE],project=id,
+    meta.data=a[a$singlet,c("sample","donor","group","mt","hb","complexity","score")],
+    min.cells=0,min.features=0)
+  list(a=a,x=x)
+}
+parts <- lapply(seq_len(nrow(manifest)),one)
+audit <- do.call(rbind,lapply(parts,function(z) z$a))
+objects <- lapply(parts,function(z) z$x)
+rm(parts)
+by_sample <- function(fun) do.call(rbind,lapply(manifest$sample,function(s) fun(audit[audit$sample==s,])))
+counts <- cbind(manifest,by_sample(function(a) data.frame(before=nrow(a),QC_failed=sum(!a$pass),
+  after_QC=sum(a$pass),doublets=sum(a$call=="doublet"),singlets=sum(a$singlet),
+  doublet_pct=round(100*sum(a$call=="doublet")/sum(a$pass),2),
+  retained_pct=round(100*mean(a$singlet),2))))
+stopifnot(all(counts$after_QC==counts$doublets+counts$singlets))
+csv(counts,"01_QC_counts.csv")
+saveRDS(list(audit=audit,counts=counts,manifest=manifest),path("01_audit.rds"))
+} else {
+  old <- readRDS(file.path(params$reuse,"01_audit.rds"))
+  stopifnot(identical(old$manifest,manifest))
+  audit <- old$audit
+  counts <- old$counts
+  rm(old)
+}
+knitr::kable(counts)
+```
+
+### Per-sample QC report
+
+Input, basic QC and retained singlets are nested sets. Doublet rates use the QC-passing cells. Hemoglobin UMI fraction is not an erythrocyte count. Failed criteria overlap. Distinct genes per specimen require a fresh matrix run.
+
+```{r qcplots,fig.width=14,fig.height=6}
+qc_report <- function(audit,manifest,folder,show=FALSE){
+  dir.create(folder,recursive=TRUE,showWarnings=FALSE)
+  ids <- manifest$sample
+  stopifnot(setequal(ids,unique(audit$sample)),!anyDuplicated(ids),
+    all(audit$singlet==(audit$call=="singlet")),
+    all(audit$pass==(audit$call %in% c("singlet","doublet"))))
+  a <- audit
+  a$sample <- factor(a$sample,levels=ids)
+  save_table <- function(d,n) write.csv(d,file.path(folder,paste0(n,".csv")),row.names=FALSE)
+  series <- unique(manifest$series)
+  base <- theme_minimal(base_size=11)+theme(panel.grid.minor=element_blank(),
+    panel.grid.major.x=element_blank(),legend.position="top",
+    plot.title=element_text(face="bold",colour="#173654"),
+    axis.text.x=element_text(angle=35,hjust=1),strip.text=element_text(face="bold"))
+  put <- function(p,name,w=11,h=5.6){
+    p <- p+base+labs(subtitle=series)
+    for(ext in c("pdf","png")) ggsave(file.path(folder,paste0(name,".",ext)),plot=p,width=w,height=h,dpi=300,bg="white")
+    if(show) print(p)
+    invisible(p)
+  }
+  stages <- list(Input=rep(TRUE,nrow(a)),QC=a$pass,Singlet=a$singlet)
+  colors <- c(Input="#8497AE",QC="#3578B8",Singlet="#138779")
+  cuts <- list(genes=c(200,5000),UMI=1000,mt=10,hb=5,complexity=.7)
+  desc <- c(genes="Detected genes per cell (nFeature_RNA)",UMI="UMIs per cell (nCount_RNA)",
+    mt="Mitochondrial UMIs (%)",hb="Hemoglobin UMIs (%)",complexity="log10(genes) / log10(UMIs)")
+  d <- do.call(rbind,lapply(names(stages),function(k){
+    z <- a[stages[[k]],c("sample",names(desc))]
+    z$stage <- k
+    z
+  }))
+  d$stage <- factor(d$stage,levels=names(stages))
+  rows <- split(d,interaction(d$sample,d$stage,drop=TRUE))
+  summary_tbl <- do.call(rbind,lapply(rows,function(z) do.call(rbind,lapply(names(desc),function(k){
+    v <- z[[k]]
+    data.frame(series=series,sample=z$sample[1],stage=z$stage[1],metric=k,cells=length(v),
+      mean=mean(v),median=median(v),q25=unname(quantile(v,.25)),q75=unname(quantile(v,.75)))
+  }))))
+  save_table(summary_tbl,"QC_metrics")
+  cnt <- do.call(rbind,lapply(split(a,a$sample),function(z){
+    n <- nrow(z)
+    q <- sum(z$pass)
+    db <- sum(z$call=="doublet")
+    s <- sum(z$singlet)
+    stopifnot(q>0,q==s+db)
+    data.frame(sample=z$sample[1],Input=n,QC=q,Singlet=s,failed=n-q,doublets=db,
+      QC_pass_pct=100*q/n,doublet_pct=100*db/q,retained_pct=100*s/n,
+      Hb_ge5_pct=100*mean(z$hb>=5),MT_ge10_pct=100*mean(z$mt>=10))
+  }))
+  tab <- cbind(manifest,cnt[match(ids,cnt$sample),-1])
+  save_table(tab,"QC_counts")
+  long <- function(keys) do.call(rbind,lapply(keys,function(k)
+    data.frame(sample=cnt$sample,type=factor(k,levels=keys),value=cnt[[k]])))
+  pos <- position_dodge(.86)
+  p <- ggplot(long(names(stages)),aes(sample,value,fill=type))+
+    geom_col(position=pos,width=.8)+geom_text(aes(label=value),position=pos,vjust=-.35,size=3)+
+    scale_fill_manual(values=colors)+scale_y_continuous(expand=expansion(mult=c(0,.12)))+
+    labs(x=NULL,y="Cells",fill=NULL,title="Cell counts across filtering stages")
+  put(p,"01_cell_counts",12)
+  b <- long(c("Singlet","doublets","failed"))
+  b$value <- 100*b$value/cnt$Input[match(b$sample,cnt$sample)]
+  put(ggplot(b,aes(sample,value,fill=type))+geom_col(width=.7)+
+    geom_text(aes(label=ifelse(value>=5,sprintf("%.1f%%",value),"")),position=position_stack(vjust=.5),colour="white")+
+    scale_fill_manual(values=c("#138779","#CD702D","#687D99"))+
+    labs(x=NULL,y="% of input cells",fill=NULL,title="Cell retention and mutually exclusive losses"),"02_retention")
+  put(ggplot(cnt,aes(sample,doublet_pct))+geom_col(fill="#BF632A",width=.62)+
+    geom_text(aes(label=sprintf("%.2f%%\n%d / %d",doublet_pct,doublets,QC)),vjust=-.2,size=3.3)+
+    scale_y_continuous(expand=expansion(mult=c(0,.23)))+
+    labs(title="Predicted doublets among cells passing QC",x=NULL,y="Doublets / QC-passing cells (%)"),"03_doublet_rate")
+  put(ggplot(subset(a,pass),aes(score,fill=call))+geom_histogram(bins=45)+
+    facet_wrap(~sample,scales="free_y")+scale_fill_manual(values=c(doublet="#BF632A",singlet="#138779"))+
+    labs(title="scDblFinder scores after QC",x="Doublet score",y="Cells",fill=NULL),"04_doublet_scores",12,7)
+  failures <- with(a,data.frame(low_genes=genes<=200,high_genes=genes>=5000,
+    low_UMI=UMI<1000,high_MT=mt>=10,high_Hb=hb>=5,low_complexity=complexity<.7))
+  stopifnot(all((rowSums(failures)==0)==a$pass))
+  f <- do.call(rbind,lapply(names(failures),function(k){
+    n <- as.integer(tapply(failures[[k]],a$sample,sum))
+    data.frame(series=series,sample=cnt$sample,criterion=k,n=n,pct=100*n/cnt$Input)
+  }))
+  save_table(f,"QC_failure_reasons")
+  put(ggplot(f,aes(sample,criterion,fill=pct))+geom_tile(colour="white")+
+    geom_text(aes(label=sprintf("%.2f%%",pct)),size=3.4)+scale_fill_gradient(low="#F4F8FB",high="#E49A65")+
+    labs(x=NULL,y=NULL,title="QC failures by criterion",fill="% input",caption="A cell may fail more than one criterion."),"05_failures")
+  for(k in names(desc)){
+    p <- ggplot(d,aes(sample,.data[[k]],fill=stage))+
+      geom_violin(scale="width",trim=TRUE,alpha=.65)+
+      geom_boxplot(width=.18,outlier.shape=NA,fill="white",linewidth=.32)+
+      geom_hline(yintercept=cuts[[k]],colour="#B34A38",linetype=2)+
+      facet_wrap(~stage,nrow=1)+scale_fill_manual(values=colors,guide="none")+
+      labs(x=NULL,y=desc[[k]],title=desc[[k]],caption="White box: median and IQR. Dashed lines: QC thresholds.")
+    put(p,paste0("06_",k),15,5.6)
+  }
+  med <- subset(summary_tbl,metric!="complexity")
+  med$metric <- factor(med$metric,levels=names(desc),labels=unname(desc))
+  put(ggplot(med,aes(sample,median,colour=stage,group=sample))+
+    geom_point(size=2.5,position=position_dodge(.4),aes(group=stage))+
+    scale_colour_manual(values=colors)+facet_wrap(~metric,scales="free_y")+
+    labs(x=NULL,y="Median per sample",colour=NULL,title="Sample medians across filtering stages"),"07_medians",13,8)
+  if("total_genes" %in% names(a)){
+    detected <- unique(a[,c("sample","total_genes","qc_genes","singlet_genes")])
+    names(detected) <- c("sample",names(stages))
+    save_table(detected,"QC_distinct_genes")
+    gd <- do.call(rbind,lapply(names(stages),function(k)
+      data.frame(sample=detected$sample,stage=factor(k,levels=names(stages)),genes=detected[[k]])))
+    put(ggplot(gd,aes(sample,genes,fill=stage))+geom_col(position=pos,width=.8)+
+      geom_text(aes(label=genes),position=pos,vjust=-.2,size=3)+
+      scale_fill_manual(values=colors)+labs(x=NULL,y="Distinct genes",fill=NULL,
+        title="Genes with at least one UMI per specimen"),"08_distinct_genes",13)
+  }
+  invisible(tab)
+}
+
+qc_summary <- qc_report(audit,manifest,path("QC_plots"),show=TRUE)
+knitr::kable(qc_summary,digits=2)
+
+```
+
+### Supplementary Table 3d | Per-specimen quality control
+
+```{r qc_export}
+stopifnot(all(counts$before == counts$QC_failed + counts$after_QC))
+csv(counts,"Table3d.csv")
+```
+
+## PCA and donor integration
+
+Merge singlets within this series only. RNA LogNormalize (10,000), VST 2,000 features, centering/scaling without regression, 50 PCs. Both embeddings use dimensions 1–30, 20-neighbor SNN, Louvain resolution 0.5, UMAP cosine metric, 30 neighbors, min.dist 0.3, spread 1. Harmony corrects the PCA embedding by donor only. UMAP separation is not a statistical test.
+
+```{r integrate}
+if(!resume){
+x <- merge(objects[[1]],y=objects[-1],merge.data=FALSE)
+rm(objects)
+x <- JoinLayers(x,assay="RNA")
+DefaultAssay(x) <- "RNA"
+x <- NormalizeData(x,normalization.method="LogNormalize",scale.factor=10000)
+x <- FindVariableFeatures(x,selection.method="vst",nfeatures=2000)
+x <- ScaleData(x,features=VariableFeatures(x))
+x <- RunPCA(x,features=VariableFeatures(x),npcs=50,seed.use=seed)
+fig(ElbowPlot(x,ndims=50),"02_elbow")
+embed <- function(x,red,tag){
+  graphs <- paste0(tag,c("_nn","_snn"))
+  x <- FindNeighbors(x,reduction=red,dims=1:30,k.param=20,graph.name=graphs)
+  x <- FindClusters(x,graph.name=graphs[2],algorithm=1,resolution=.5,random.seed=seed)
+  x[[paste0(tag,"_cluster")]] <- as.character(Idents(x))
+  x <- RunUMAP(x,reduction=red,dims=1:30,umap.method="uwot",metric="cosine",
+    n.neighbors=30L,min.dist=.3,spread=1,seed.use=seed,
+    reduction.name=paste0("umap.",tag),reduction.key=paste0(toupper(tag),"UMAP_"))
+  x
+}
+x <- embed(x,"pca","pre")
+set.seed(seed)
+x <- harmony::RunHarmony(x,group.by.vars="donor",reduction.use="pca",
+    dims.use=1:30,reduction.save="harmony",project.dim=FALSE,theta=2)
+x <- embed(x,"harmony","post")
+Idents(x) <- "post_cluster"
+saveRDS(x,path("02_integrated.rds"),compress=FALSE)
+} else {
+  x <- readRDS(file.path(params$reuse,"02_integrated.rds"))
+  stopifnot(setequal(colnames(x),audit$cell[audit$singlet]))
+}
+for(k in c("donor","sample","group")){
+  p <- DimPlot(x,reduction="umap.pre",group.by=k,shuffle=TRUE,seed=seed)+ggtitle("PCA")
+  q <- DimPlot(x,reduction="umap.post",group.by=k,shuffle=TRUE,seed=seed)+ggtitle("Harmony")
+  fig(patchwork::wrap_plots(p,q),paste0("02_",k),13,5)
+}
+fig(DimPlot(x,reduction="umap.post",label=TRUE),"02_clusters")
+csv(as.data.frame(table(cluster=x$post_cluster,sample=x$sample)),"02_cluster_sample.csv")
+csv(as.data.frame(table(before=x$pre_cluster,after=x$post_cluster)),"02_cluster_crosswalk.csv")
+```
+
+## Cartilage marker distribution
+
+Tissue origin determines inclusion. These RNA overlays assess marker distribution without assigning cell states or requiring marker positivity. Each gene has its own full expression scale shared across conditions. Percentages use all retained singlets in the corresponding specimen.
+
+```{r cartilage,fig.width=13,fig.height=8}
+DefaultAssay(x) <- "RNA"
+genes <- c("ACAN","COL2A1","SOX9","COMP","COL11A1","HAPLN1")
+present <- intersect(genes,rownames(x))
+if(length(present)!=6) stop("Check gene symbols")
+csv(data.frame(gene=genes,available=genes%in%present),"03_panel.csv")
+x$condition <- factor(x$group,levels=groups)
+for(mode in c("all","condition")){
+  p <- FeaturePlot(x,features=present,reduction="umap.post",slot="data",
+    cols=c("#E6E9EF","#842356"),order=TRUE,pt.size=.22,
+    split.by=if(mode=="condition") "condition" else NULL,
+    keep.scale="feature",combine=FALSE,raster=FALSE)
+  grid <- patchwork::wrap_plots(p,ncol=if(mode=="all") 3 else 4)
+  fig(grid,paste0("03_FeaturePlot_",mode),12,8)
+  ggsave(path(paste0("03_FeaturePlot_",mode,".png")),grid,width=12,
+     height=8,dpi=300,bg="white")
+}
+rna <- LayerData(x,assay="RNA",layer="data")[present,colnames(x),drop=FALSE]
+summary_one <- function(s){
+  y <- rna[,x$sample==s,drop=FALSE]
+  detected <- Matrix::colSums(y>0)
+  n <- c(Matrix::rowSums(y>0),sum(detected>=1),sum(detected>=2))
+  data.frame(sample=s,marker=c(present,"Any marker","At least two"),cells=ncol(y),
+    positive=as.integer(n),pct=100*as.numeric(n)/ncol(y),row.names=NULL)
+}
+freq <- do.call(rbind,lapply(manifest$sample,summary_one))
+csv(freq,"03_marker_detection.csv")
+
+freq$sample <- factor(freq$sample,levels=rev(manifest$sample))
+freq$marker <- factor(freq$marker,levels=c(present,"Any marker","At least two"))
+fig(ggplot(freq,aes(marker,sample,fill=pct))+geom_tile(colour="white")+
+  geom_text(aes(label=sprintf("%.1f%%",pct)))+
+  scale_fill_gradient(low="#F4F7FB",high="#62B9AC",limits=c(0,100))+
+  theme_minimal()+labs(x=NULL,y=NULL,fill="Detected (%)"),"03_marker_heatmap",12,5)
+```
+
+## Supplementary Figure 1a | Expression overlay
+
+```{r expression_map}
+condition_map <- DimPlot(x,reduction="umap.post",group.by="condition",shuffle=TRUE,seed=seed) +
+  scale_color_manual(values=c(Normal="#2166AC", OA="#B2182B"))
+gene_map <- FeaturePlot(x,features="PTGES2",reduction="umap.post",order=TRUE,
+  cols=c("#E6E9EF","#842356"),combine=FALSE)[[1]]
+fig(patchwork::wrap_plots(condition_map,gene_map),"SuppFig1a",11,5)
+```
+
+## Donor-level comparisons | Supplementary Tables 3e and 3f
+
+Each sample contributes one mean of log-normalized RNA values (including zeros) and one percentage of cells with at least one target UMI. Tests are two-sided. BH correction covers the two endpoints per gene and series. Only PTGES2 enters Tables 3e and 3f.
+
+```{r GSE169454_expression, fig.width=8.6, fig.height=4.5, message=FALSE, warning=TRUE}
+
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+plot_dir <- file.path(out, "04_PTGES2_expression")
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+
+# x <- readRDS(file.path(out, "02_integrated.rds"))
+
+DefaultAssay(x) <- "RNA"
+
+expr_mat <- LayerData(x, assay = "RNA", layer = "data")
+count_mat <- LayerData(x, assay = "RNA", layer = "counts")
+
+meta <- x[[]][colnames(expr_mat), , drop = FALSE]
+stopifnot(identical(rownames(meta),colnames(expr_mat)),setequal(meta$sample,manifest$sample))
+stopifnot(all(as.integer(table(factor(meta$sample, levels=counts$sample))) == counts$singlets))
+
+print(table(meta$donor))
+
+stopifnot("PTGES2" %in% rownames(expr_mat))
+stopifnot("PTGES2" %in% rownames(count_mat))
+
+idx <- match(meta$sample, manifest$sample)
+stopifnot(!anyNA(idx),all(meta$donor==manifest$donor[idx]),all(meta$group==manifest$group[idx]))
+meta$gsm <- manifest$gsm[idx]
+meta$condition <- meta$group
+df <- data.frame(
+  cell = colnames(expr_mat),
+  sample = meta$sample,
+  gsm = meta$gsm,
+  donor = meta$sample,
+  condition = meta$condition,
+  UMI = meta$nCount_RNA,
+  expression = as.numeric(expr_mat["PTGES2", ]),
+  raw_count = as.numeric(count_mat["PTGES2", colnames(expr_mat)]),
+  stringsAsFactors = FALSE
+)
+
+df$positive <- df$raw_count > 0
+
+stopifnot(all((df$expression > 0) == df$positive))
+
+ptges2_sample <- df %>%
+  dplyr::group_by(gsm, sample, donor, condition) %>%
+  dplyr::summarise(
+    n = dplyr::n(),
+    median_UMI = median(UMI),
+    mean_expr = mean(expression),
+    median_expr = median(expression),
+    positive = sum(raw_count > 0),
+    pct_positive = mean(raw_count > 0) * 100,
+    .groups = "drop"
+  ) %>%
+  dplyr::mutate(
+    series = "GSE169454",
+    stage = "final",
+    condition = factor(condition, levels = c("Normal","OA"))
+  ) %>%
+  dplyr::arrange(gsm) %>%
+  dplyr::select(series, gsm, sample, donor, condition, stage, n,
+                median_UMI, mean_expr, median_expr, positive, pct_positive)
+
+print(ptges2_sample)
+
+stopifnot(nrow(ptges2_sample) == 7)
+stopifnot(sum(ptges2_sample$n) == ncol(x))
+
+knitr::kable(ptges2_sample, digits = 6)
+
+group_summary <- ptges2_sample %>%
+  dplyr::group_by(condition) %>%
+  dplyr::summarise(
+    n_samples = dplyr::n(),
+    n_cells = sum(n),
+    mean_expression = mean(mean_expr),
+    median_expression = median(mean_expr),
+    mean_positive_pct = mean(pct_positive),
+    median_positive_pct = median(pct_positive),
+    .groups = "drop"
+  )
+
+print(group_summary)
+knitr::kable(group_summary, digits = 6)
+
+p_mean <- wilcox.test(mean_expr ~ condition, data = ptges2_sample,
+                      alternative = "two.sided")$p.value
+
+p_pct <- wilcox.test(pct_positive ~ condition, data = ptges2_sample,
+                     alternative = "two.sided")$p.value
+
+effect_mean <- with(ptges2_sample,
+  median(mean_expr[condition == "OA"]) - median(mean_expr[condition == "Normal"]))
+
+effect_pct <- with(ptges2_sample,
+  median(pct_positive[condition == "OA"]) - median(pct_positive[condition == "Normal"]))
+
+test_result <- data.frame(
+  stage = "final",
+  endpoint = c("mean_expr", "pct_positive"),
+  contrast = "OA minus Normal",
+  method = "rank sum",
+  n1 = 3, n2 = 4,
+  effect = c(effect_mean, effect_pct),
+  p = c(p_mean, p_pct)
+)
+
+test_result$BH_final <- p.adjust(test_result$p, method = "BH")
+
+print(test_result)
+knitr::kable(test_result, digits = 6)
+
+write.csv(ptges2_sample, file.path(plot_dir, "PTGES2_sample_expression.csv"),
+          row.names = FALSE)
+
+write.csv(group_summary, file.path(plot_dir, "PTGES2_group_summary.csv"),
+          row.names = FALSE)
+
+write.csv(test_result, file.path(plot_dir, "PTGES2_statistical_tests.csv"),
+          row.names = FALSE)
+
+ptges2_table3e <- ptges2_sample %>%
+  dplyr::rename(group = condition) %>%
+  dplyr::select(series, gsm, sample, donor, group, stage, n,
+                median_UMI, mean_expr, positive, pct_positive)
+
+write.csv(ptges2_table3e, file.path(out, "04_sample_endpoints.csv"), row.names = FALSE)
+write.csv(test_result, file.path(out, "04_tests.csv"), row.names = FALSE)
+
+condition_cols <- c(Normal = "#67A9CF", OA = "#EF8A62")
+condition_point_cols <- c(Normal = "#2166AC", OA = "#B2182B")
+
+theme_pub <- theme_classic(base_size = 12) +
+  theme(
+    axis.text = element_text(color = "black"),
+    axis.title = element_text(color = "black"),
+    plot.title = element_text(hjust = 0.5, size = 13),
+    legend.title = element_blank(),
+    legend.key.size = grid::unit(0.4, "cm"),
+    legend.text = element_text(size = 10)
+  )
+
+p_mean_plot <- ggplot(ptges2_sample,
+                      aes(x = condition, y = mean_expr, fill = condition)) +
+  geom_boxplot(width = 0.35, outlier.shape = NA, alpha = 0.8) +
+  geom_point(aes(color = condition), size = 3.2, alpha = 0.95,
+             position = position_jitter(width = 0.08, height = 0, seed = 123)) +
+  scale_fill_manual(values = condition_cols) +
+  scale_color_manual(values = condition_point_cols) +
+  labs(
+    title = expression(italic(PTGES2) ~ "mean expression"),
+    x = NULL,
+    y = "Sample mean expression, log-normalized"
+  ) +
+  theme_pub +
+  theme(legend.position = "none")
+
+p_pct_plot <- ggplot(ptges2_sample,
+                     aes(x = condition, y = pct_positive, fill = condition)) +
+  geom_boxplot(width = 0.35, outlier.shape = NA, alpha = 0.8) +
+  geom_point(aes(color = condition), size = 3.2, alpha = 0.95,
+             position = position_jitter(width = 0.08, height = 0, seed = 123)) +
+  scale_fill_manual(values = condition_cols) +
+  scale_color_manual(values = condition_point_cols) +
+  labs(
+    title = expression(italic(PTGES2) * "-positive cells"),
+    x = NULL,
+    y = expression(italic(PTGES2) * "-positive cells (%)")
+  ) +
+  theme_pub +
+  theme(legend.position = "right")
+
+p_combined <- p_mean_plot + p_pct_plot +
+  plot_layout(widths = c(1, 1))
+
+print(p_combined)
+
+save_pub <- function(p, filename, width, height){
+  ggsave(file.path(plot_dir, paste0(filename, ".pdf")),
+         p, width = width, height = height, bg = "white")
+  ggsave(file.path(plot_dir, paste0(filename, ".png")),
+         p, width = width, height = height, dpi = 600, bg = "white")
+}
+
+save_pub(p_mean_plot, "PTGES2_mean_expression", 4.2, 4.5)
+save_pub(p_pct_plot, "PTGES2_positive_proportion", 5.2, 4.5)
+save_pub(p_combined, "SuppFig1b_PTGES2", 8.6, 4.5)
+
+```
+
+## Reproducibility
+
+```{r session}
+capture.output(sessionInfo(),file=path("sessionInfo.txt"))
+sessionInfo()
+```
+
